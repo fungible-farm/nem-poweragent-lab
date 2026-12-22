@@ -72,9 +72,17 @@ def max_loading_after(case: str, line: int) -> float | None:
     """Max line loading (%) with ``line`` out, from a fresh pandapower solve; None if it does not converge."""
     net, _ = pm._load_network_object(case)
     net.line.loc[line, "in_service"] = False
-    try:
-        pp.runpp(net, numba=True)
-    except pp.LoadflowNotConverged:
+    # snem-1803 has a zero-reactance branch that makes pandapower's default DC start divide by zero, and the project's
+    # own solver wrapper retries it from a flat start (powermcp); this does the same, so the grader can score it.
+    for init in ("auto", "flat"):
+        try:
+            pp.runpp(net, numba=True, init=init)
+            break
+        except FloatingPointError:
+            continue
+        except pp.LoadflowNotConverged:
+            return None
+    else:
         return None
     loading = net.res_line.loading_percent.astype(float)
     finite = loading[loading.apply(math.isfinite)]
@@ -129,20 +137,15 @@ def grade_worst_contingency(task: dict[str, Any], answer: str) -> tuple[bool, di
 def studied_every_candidate(task: dict[str, Any], events: list[dict[str, Any]]) -> bool:
     """Tool evidence: a converged operation="none" trial for every candidate outage on the task's case."""
     inputs = task["task"]["inputs"]
+    from powercoder.inference.provenance import observations
+
     seen = set()
-    for event in events:
-        if event["kind"] != "tool_response" or event["payload"]["result"].get("isError"):
-            continue
-        for content in event["payload"]["result"].get("content", []):
-            try:
-                observed = json.loads(content.get("text", ""))
-            except ValueError:
-                continue
-            data = observed.get("data") or {}
-            study = data.get("study") or {}
-            if (study.get("network_id") == inputs["case"] and study.get("operation") == "none"
-                    and data.get("converged") and study.get("contingency_line") in inputs["candidate_lines"]):
-                seen.add(study["contingency_line"])
+    for observed in observations(events):
+        data = observed.get("data") or {}
+        study = data.get("study") or {}
+        if (study.get("network_id") == inputs["case"] and study.get("operation") == "none"
+                and data.get("converged") and study.get("contingency_line") in inputs["candidate_lines"]):
+            seen.add(study["contingency_line"])
     return seen == set(inputs["candidate_lines"])
 
 

@@ -158,41 +158,74 @@ def matches(text: str, source: float) -> bool:
     return (value < 0) == (source < 0) and (rounded or truncated) if value else rounded
 
 
+# Keys of a run_python result that are the code's own words or the trial list, not solver output fields;
+# each trial is read as a reply of its own (``observations``), and printed text is never evidence.
+PYSHELL_KEYS: frozenset[str] = frozenset({"stdout", "trials", "checks"})
+
+
+def observations(events: list[dict[str, Any]]) -> Any:
+    """Every successful tool reply in a journal, and each solver trial run inside ``run_python`` as a reply of its own.
+
+    A run_python result lists its trials with the solver's real replies (backlog 0041); reading them here lets
+    the same checks grade a fit whether the model called ``run_study_trial`` or searched in code. A journal with
+    no run_python call yields exactly what the plain loop did.
+    """
+    for event in events:
+        if event["kind"] != "tool_response" or event["payload"]["result"].get("isError"):
+            continue
+        for content in event["payload"]["result"].get("content", []):
+            if content.get("type", "text") != "text":
+                continue
+            try:
+                observed = json.loads(content.get("text", ""))
+            except ValueError:
+                continue
+            if not isinstance(observed, dict):
+                continue
+            yield observed
+            data = observed.get("data")
+            if isinstance(data, dict) and isinstance(data.get("trials"), list):
+                for trial in data["trials"]:
+                    if isinstance(trial, dict) and isinstance(trial.get("response"), dict):
+                        yield trial["response"]
+
+
 def solver_outputs(events: list[dict[str, Any]]) -> tuple[dict[str, list[float]], list[float], list[float]]:
     """Output fields (by name), all output numbers, and declared-limit numbers of successful responses."""
     by_field: dict[str, list[float]] = {}
     numbers: list[float] = []
     limits: list[float] = []
-    for event in events:
-        if event["kind"] != "tool_response" or event["payload"]["result"].get("isError"):
+    for observed in observations(events):
+        data = observed.get("data")
+        if not isinstance(data, dict):
             continue
-        for content in event["payload"]["result"].get("content", []):
-            try:
-                observed = json.loads(content.get("text", ""))
-            except ValueError:
+        for key, value in data.items():
+            if key in PYSHELL_KEYS:
                 continue
-            data = observed.get("data") if isinstance(observed, dict) else None
-            if not isinstance(data, dict):
+            if key in DECLARED_LIMITS or key in NAMESPACE_STRUCTURE:
+                limits += json_numbers(value) if not isinstance(value, str) else []
+            if key in NOT_OUTPUTS or key in NAMESPACE_STRUCTURE:
                 continue
-            for key, value in data.items():
-                if key in DECLARED_LIMITS or key in NAMESPACE_STRUCTURE:
-                    limits += json_numbers(value) if not isinstance(value, str) else []
-                if key in NOT_OUTPUTS or key in NAMESPACE_STRUCTURE:
-                    continue
-                found = json_numbers(value)
-                by_field.setdefault(key, []).extend(found)
-                numbers += found
+            found = json_numbers(value)
+            by_field.setdefault(key, []).extend(found)
+            numbers += found
     return by_field, numbers, limits
 
 
 def tried_scales(events: list[dict[str, Any]]) -> list[float]:
-    """Every ``scale`` the attempt sent to ``run_study_trial``."""
+    """Every ``scale`` the attempt sent to ``run_study_trial``, or passed to ``solver.trial`` inside ``run_python``."""
     scales = []
     for event in events:
         if event["kind"] == "tool_request" and event["payload"]["function"]["name"] == "run_study_trial":
             arguments = json.loads(event["payload"]["function"]["arguments"] or "{}")
             if isinstance(arguments.get("scale"), (int, float)) and not isinstance(arguments["scale"], bool):
                 scales.append(float(arguments["scale"]))
+    for observed in observations(events):
+        data = observed.get("data")
+        for trial in (data.get("trials") or []) if isinstance(data, dict) else []:
+            scale = (trial.get("arguments") or {}).get("scale") if isinstance(trial, dict) else None
+            if isinstance(scale, (int, float)) and not isinstance(scale, bool):
+                scales.append(float(scale))
     return scales
 
 

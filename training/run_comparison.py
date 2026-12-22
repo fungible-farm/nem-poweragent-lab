@@ -79,6 +79,9 @@ GRANITE_CONFIG: Path = Path("training/unsloth/config.granite42.yaml")
 REPO: Path = Path(__file__).resolve().parents[1]
 # The exact Qwen base mount and snapshot the r2 base evaluation served; the
 # snapshot's files are symlinks into the hub cache, so mount the hub, not it.
+# vLLM --tool-call-parser for the served model. The Qwen3.5-4B students and the Granite runs use qwen3_coder;
+# another vendor's model overrides it (run_student_eval --tool-parser, backlog 0039).
+TOOL_CALL_PARSER: str = "qwen3_coder"
 HF_HUB: Path = Path.home() / ".cache/huggingface/.cache/hub"
 QWEN_BASE_SNAPSHOT: str = "models--Qwen--Qwen3.5-4B/snapshots/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
 QWEN_STUDENT: Path = Path("training/unsloth/out/merged-bf16")
@@ -131,17 +134,29 @@ def container_info(name: str) -> dict[str, Any]:
     return json.loads(subprocess.check_output(["podman", "inspect", name, "--format", template], text=True))
 
 
-def command(args: list[str], log: Path, events: TextIO) -> None:
-    """Run one stage exactly once, preserving its complete stdout and stderr."""
-    parallel([(args, log)], events)
+# Exit code journaled for a stage the driver killed at its deadline; 124 is coreutils ``timeout``'s.
+STAGE_TIMEOUT_EXIT: int = 124
 
 
-def parallel(stages: list[tuple[list[str], Path]], events: TextIO) -> None:
+def command(args: list[str], log: Path, events: TextIO, timeout_s: float | None = None) -> None:
+    """Run one stage exactly once, preserving its complete stdout and stderr.
+
+    ``timeout_s`` bounds the stage's wall time; None (the default) waits forever.
+    """
+    parallel([(args, log)], events, timeout_s)
+
+
+def parallel(stages: list[tuple[list[str], Path]], events: TextIO, timeout_s: float | None = None) -> None:
     """Run stages concurrently, each exactly once, then fail if any failed.
 
     Every stage runs to completion even when another fails: a failed Granite
     training must not discard hours of independent Qwen evaluation evidence.
+
+    ``timeout_s`` counts from this call for every stage: one still running at the deadline is killed
+    and journaled as a failure with exit code ``STAGE_TIMEOUT_EXIT`` (a hung stage otherwise holds
+    the driver, and the GPU, forever: GRPO pilot r7, iteration 1's rollouts).
     """
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
     running = []
     for args, log in stages:
         record(events, "stage_start", {"command": args, "log": str(log), "unix_time": time.time()})
@@ -151,7 +166,12 @@ def parallel(stages: list[tuple[list[str], Path]], events: TextIO) -> None:
         running.append((process, output, args, log))
     failures = []
     for process, output, args, log in running:
-        code = process.wait()
+        try:
+            code = process.wait(None if deadline is None else max(deadline - time.monotonic(), 0.0))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            code = STAGE_TIMEOUT_EXIT
         output.close()
         record(events, "stage_exit", {"exit_code": code, "unix_time": time.time(), "log": str(log)})
         if code:
@@ -173,7 +193,7 @@ def serve(source: Path, name: str, model: str, reasoning: str, root: Path, event
     # vLLM preallocates this fraction of total memory, so that is the floor.
     if AWAIT_HOST_MEMORY:
         await_memory(name, int(memory_fraction * meminfo_bytes("MemTotal")), events)
-    args = ["podman", "run", "-d", "--name", name, *INFERENCE_CONTAINER_ARGS, "--device", "nvidia.com/gpu=all",
+    args = ["podman", "run", "-d", "--replace", "--name", name, *INFERENCE_CONTAINER_ARGS, "--device", "nvidia.com/gpu=all",
             "--security-opt", "label=disable", "--shm-size", "1g", "-p", f"127.0.0.1:{port}:8000",
             "-v", f"{source.resolve()}:/student:ro", "-e", "HF_HUB_OFFLINE=1", "-e", "TRANSFORMERS_OFFLINE=1",
             "--entrypoint", INFERENCE_PYTHON, INFERENCE_IMAGE,
@@ -181,7 +201,7 @@ def serve(source: Path, name: str, model: str, reasoning: str, root: Path, event
             "--served-model-name", model,
             "--host", "0.0.0.0", "--port", "8000", "--dtype", "bfloat16", "--max-model-len", str(CONTEXT_TOKENS),
             "--max-num-seqs", str(CONCURRENCY), "--gpu-memory-utilization", str(memory_fraction), "--enforce-eager",
-            "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder", "--reasoning-parser", reasoning,
+            "--enable-auto-tool-choice", "--tool-call-parser", TOOL_CALL_PARSER, *(["--reasoning-parser", reasoning] if reasoning else []),
             "--generation-config", "vllm", "--limit-mm-per-prompt", '{"image":0,"video":0}', *vllm_args]
     command(args, root / f"{name}-start.log", events)
     info = container_info(name)

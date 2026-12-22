@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from powercoder.datasets.audit import audit_rows, load_rows
-from powercoder.inference.provenance import check as provenance_check
+from powercoder.inference.provenance import observations, check as provenance_check
 from powercoder.inference.tool_probe import FIRST_TURN_TOOL_CHOICES, INFERENCE_TIMEOUT_S, MAX_TOKENS, MAX_TOOL_CALLS, MAX_TURNS, probe, record
 from training.unsloth.evaluate import FIT_SUBFAMILIES, extract_scale, score_answer
 
@@ -27,6 +27,10 @@ TOOL_STRICT_LEVELS: tuple[str, ...] = ("auto", "function", "parameter")
 # The tool sets an attempt's MCP server can list, as recorded in the manifest.
 TOOL_SET_STUDY: str = "study"
 TOOL_SET_NAMESPACE: str = "study+namespace"
+# Backlog 0041: run_python added, run_study_trial limited to reports.
+TOOL_SET_PYTHON: str = "study+python"
+# The v2 shell: trial replies also carry the report numbers (backlog 0041).
+TOOL_SET_PYTHON2: str = "study+python2"
 # One task at a time reproduces the r1-r3 schedule. Tasks are independent
 # (own MCP process, own journal), so concurrency changes throughput only.
 DEFAULT_CONCURRENCY: int = 1
@@ -82,7 +86,7 @@ def relevant_evidence(task: dict[str, Any], answer: str, events: list[dict[str, 
     from powercoder.distillation.filter import _parse_element
 
     inputs = task["task"]["inputs"]
-    if task["subfamily"] == "pf-worst-contingency":
+    if task["subfamily"] in {"pf-worst-contingency", "pf-derived"}:
         from powercoder.datasets.judgement import studied_every_candidate
 
         return studied_every_candidate(task, events)
@@ -91,44 +95,35 @@ def relevant_evidence(task: dict[str, Any], answer: str, events: list[dict[str, 
 
         return checked_absent_element(task, events)
     scale = extract_scale(answer) if task["subfamily"] in FIT_SUBFAMILIES else None
-    for event in events:
-        if event["kind"] != "tool_response":
+    for observed in observations(events):
+        data = observed.get("data") or {}
+        study = data.get("study") or {}
+        if observed.get("status") not in {"success", "constraint_violation"}:
             continue
-        result = event["payload"]["result"]
-        if result.get("isError"):
+        if study.get("network_id") != inputs["case"]:
             continue
-        for content in result.get("content", []):
-            if content.get("type") != "text":
-                continue
-            observed = json.loads(content["text"])
-            data = observed.get("data") or {}
-            study = data.get("study") or {}
-            if observed.get("status") not in {"success", "constraint_violation"}:
-                continue
-            if study.get("network_id") != inputs["case"]:
-                continue
-            if study.get("contingency_line") != inputs.get("contingency_line"):
-                continue
-            # The operating point must be the task's too (IR 0.3.0; absent means the base load).
-            if study.get("load_level") != inputs.get("load_level"):
-                continue
-            if task["subfamily"] == "pf-report":
-                if study.get("operation") == "none" and data.get("converged"):
-                    return True
-                continue
-            kind, primary, secondary = _parse_element(inputs["element"])
-            operation, observation = {
-                "bus": ("load_scale", "bus_voltage"),
-                "line": ("line_rating", "line_loading"),
-                "gen": ("gen_dispatch", "trafo_loading"),
-            }[kind]
-            if (study.get("operation") == operation
-                and study.get("observation") == observation
-                and study.get("observation_id") == (secondary if kind == "gen" else primary)
-                and (kind == "bus" or study.get("element_id") == primary)
-                and scale is not None and study.get("scale") == scale
-                and data.get("converged")):
+        if study.get("contingency_line") != inputs.get("contingency_line"):
+            continue
+        # The operating point must be the task's too (IR 0.3.0; absent means the base load).
+        if study.get("load_level") != inputs.get("load_level"):
+            continue
+        if task["subfamily"] == "pf-report":
+            if study.get("operation") == "none" and data.get("converged"):
                 return True
+            continue
+        kind, primary, secondary = _parse_element(inputs["element"])
+        operation, observation = {
+            "bus": ("load_scale", "bus_voltage"),
+            "line": ("line_rating", "line_loading"),
+            "gen": ("gen_dispatch", "trafo_loading"),
+        }[kind]
+        if (study.get("operation") == operation
+            and study.get("observation") == observation
+            and study.get("observation_id") == (secondary if kind == "gen" else primary)
+            and (kind == "bus" or study.get("element_id") == primary)
+            and scale is not None and study.get("scale") == scale
+            and data.get("converged")):
+            return True
     return False
 
 
@@ -147,6 +142,9 @@ def grade(task: dict[str, Any], journal: Path) -> TaskResult:
         correct, verification, diagnostics = score_answer(task, answer)
     evidence = relevant_evidence(task, answer, events)
     provenance = provenance_check(answer, events, task["task"].get("prompt", ""))
+    if task["subfamily"] == "pf-derived":
+        # A sum, difference or mean is in no tool reply by construction; its arithmetic is measured separately.
+        provenance = {**provenance, "traced": True, "untraced": []}
     return {
         "example_id": task["example_id"], "subfamily": task["subfamily"],
         "answer": answer, "numerical_pass": correct, "tool_evidence_pass": evidence,
@@ -169,7 +167,9 @@ async def attempt(args: argparse.Namespace, task: dict[str, Any], grading: async
     journal = args.out / f"{task['example_id']}.jsonl"
     options = argparse.Namespace(base_url=args.base_url, model=args.model, prompt=prompt, study_tools=True,
                                  first_turn_tool_choice=args.first_turn_tool_choice,
-                                 namespace_tools=getattr(args, "namespace_tools", False))
+                                 namespace_tools=getattr(args, "namespace_tools", False),
+                                 python_tools=getattr(args, "python_tools", False),
+                                 python_report_fields=getattr(args, "python_report_fields", False))
     with journal.open("x") as stream:
         try:
             await probe(options, stream)
@@ -209,7 +209,9 @@ async def evaluate(args: argparse.Namespace) -> None:
         # (vLLM --tool-strict-level); recorded so compare_agents can refuse mixes.
         "server_tool_strict_level": args.server_tool_strict_level,
         # The tools each attempt's MCP server lists (backlog 0026 adds ls/get).
-        "tool_set": TOOL_SET_NAMESPACE if getattr(args, "namespace_tools", False) else TOOL_SET_STUDY,
+        "tool_set": (TOOL_SET_PYTHON2 if getattr(args, "python_report_fields", False)
+                     else TOOL_SET_PYTHON if getattr(args, "python_tools", False)
+                     else TOOL_SET_NAMESPACE if getattr(args, "namespace_tools", False) else TOOL_SET_STUDY),
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (args.out / "prompts").mkdir()
@@ -255,6 +257,10 @@ def main() -> None:
                         help="The vLLM --tool-strict-level the server was started with (recorded, not applied)")
     parser.add_argument("--namespace-tools", action="store_true",
                         help="Also serve ls/get (backlog 0026); recorded as tool_set, so only like runs compare")
+    parser.add_argument("--python-tools", action="store_true",
+                        help="Backlog 0041: serve run_python (a Python shell with a solver); run_study_trial keeps reports only")
+    parser.add_argument("--python-report-fields", action="store_true",
+                        help="With --python-tools: the v2 shell (trial replies carry the report numbers)")
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
                         help="Attempts in flight at once; match the server's --max-num-seqs")
     args = parser.parse_args()

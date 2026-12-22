@@ -212,6 +212,10 @@ def score_answer(task: dict, answer: str) -> tuple[bool, dict, list[str]]:
         from powercoder.distillation.filter import _check_fit
 
         return _check_fit(task, {"scale_factor": scale})
+    if task["subfamily"] == "pf-derived":
+        from powercoder.datasets.derived import grade as grade_derived
+
+        return grade_derived(task, answer)
     return (
         compare(task["subfamily"], answer, task["expected"]["answer"]),
         {"verification": "solver-generated reference matching"},

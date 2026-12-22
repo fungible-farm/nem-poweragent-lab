@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from decimal import ROUND_HALF_EVEN, Decimal
 import math
 import re
 from pathlib import Path
@@ -33,6 +34,69 @@ SCORER_VERSION: str = "solver-verified-traced-v2"
 # are unchanged: also requires the original tool evidence, and traces each number to
 # its own solver field or a tried scale (provenance.check_fields).
 SCORER_VERSION_V3: str = "solver-verified-field-traced-v3"
+
+# v4 (2026-10-30), reported beside v2: a report is judged on its VALUES, not on the phrases that label them.
+# v2 reads a value only after a fixed label ("converged in N iterations", "voltage violations = N"), so an answer
+# that says "converges in 5 iterations" or "voltage-violation count = 39" scores as missing those fields however
+# correct they are, and the judgement prompts do not dictate the wording. The tool-printed sentence of the v2 shell
+# gave one arm that wording for free. v4 finds every number in the answer, normalises each to a standard 4-decimal
+# form with exact decimal arithmetic, and requires each expected solver value to be matched by a distinct number
+# within the tolerances in NORMALISED_TOLERANCES; a tiny relative slack absorbs float representation error.
+SCORER_VERSION_NORMALISED: str = "solver-verified-normalised-v4"
+NORMAL_PLACES: int = 4
+FLOAT_SLACK: float = 1e-9
+# Tolerances of the normalised scorer. User decision 2026-10-30: "from a modelling perspective 0.8992 is the same as
+# 0.9000, especially fine for comparison", so voltages agree within 1e-3 pu (v2 used 1e-4). The loading tolerance of 0.1
+# percentage points is my extension of that example to a quantity of order 100 (the same ~0.1% relative); change it here.
+# Counts stay exact. The earlier scorer's tolerances (REPORT_TOLERANCES) are unchanged.
+NORMALISED_TOLERANCES: dict[str, float] = {"iterations": 0.0, "min_v": 1e-3, "max_v": 1e-3, "max_load": 0.1, "violations": 0.0}
+# The case name and "line N" are identifiers, not report values: remove them before reading the answer's numbers.
+IDENTIFIER_PHRASES: re.Pattern[str] = re.compile(r"\bline\s+\d+|\blines\s+\d+(?:\s*(?:,|and|&)\s*\d+)*", re.IGNORECASE)
+NUMBER_TOKEN: re.Pattern[str] = re.compile(r"(?<![\w.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w])")
+
+
+def normalise_number(token: str) -> Decimal:
+    """A written number as exact decimal text rounded half-even to ``NORMAL_PLACES`` places: ``0.90``, ``0.9000`` and
+    ``0.9000000000001`` normalise alike, so representation error cannot decide a result."""
+    return Decimal(token.replace(",", "")).quantize(Decimal(1).scaleb(-NORMAL_PLACES), rounding=ROUND_HALF_EVEN)
+
+
+def answer_numbers(answer: str, case: str = "") -> list[Decimal]:
+    """Every number the answer writes, normalised, without the case name and ``line N`` identifiers."""
+    text = answer.replace("**", " ").replace("`", " ")
+    if case:
+        text = text.replace(case, " ")
+    text = IDENTIFIER_PHRASES.sub(" ", text)
+    out = []
+    for match in NUMBER_TOKEN.finditer(text):
+        try:
+            out.append(normalise_number(match.group(0)))
+        except ArithmeticError:
+            continue
+    return out
+
+
+def report_matches_normalised(answer: str, expected: ReportFields, case: str = "") -> bool:
+    """Wording-independent value check of a report against the solver's fields (see ``SCORER_VERSION_NORMALISED``).
+
+    A converged report needs no particular word, only no claim of failure; each of the five expected values must be
+    matched by a distinct written number within its physical tolerance (iterations and violations exactly).
+    """
+    claimed = parse_report(answer).get("outcome")
+    if expected["outcome"] != "converged":
+        return claimed == expected["outcome"]
+    if claimed in {"execution_failure", "non_convergence"}:
+        return False
+    remaining = answer_numbers(answer, case)
+    for key, tolerance in NORMALISED_TOLERANCES.items():
+        target = normalise_number(repr(expected[key]))
+        allowed = Decimal(repr(tolerance)) + Decimal(repr(FLOAT_SLACK)) * max(Decimal(1), abs(target))
+        near = [n for n in remaining if abs(n - target) <= allowed]
+        if not near:
+            return False
+        remaining.remove(min(near, key=lambda n: abs(n - target)))
+    return True
+
 NUMBER: str = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)"
 # Use the existing documented tolerances, including exact discrete counts.
 REPORT_TOLERANCES: dict[str, float] = {
@@ -166,6 +230,10 @@ def score_numerical(task: dict[str, Any], answer: str) -> tuple[bool, dict[str, 
     """Check fits at the final candidate and reports against a fresh AC solve."""
     if task["subfamily"] in FIT_SUBFAMILIES:
         return score_answer(task, answer)
+    if task["subfamily"] == "pf-derived":
+        from powercoder.datasets.derived import grade as grade_derived
+
+        return grade_derived(task, answer)
     if task["subfamily"] == "pf-worst-contingency":
         from powercoder.datasets.judgement import grade_worst_contingency
 
@@ -196,10 +264,19 @@ def rescore_run(directory: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         if answer != row["answer"]:
             raise ValueError("Scored answer disagrees with the actual model response")
         correct, evidence, diagnostics = score_numerical(task, answer)
+        # v4: the same score except a report is read by value, not by label (SCORER_VERSION_NORMALISED).
+        normalised = correct
+        if task["subfamily"] == "pf-report":
+            expected, _evidence = solve_report(task)
+            normalised = report_matches_normalised(answer, expected, task["task"]["inputs"].get("case", ""))
         provenance = provenance_check(answer, events, task["task"].get("prompt", ""))
         fields = check_fields(task, answer, events)
+        if task["subfamily"] == "pf-derived":  # a derived number is in no tool reply; arithmetic_exposure measures it instead
+            provenance = {**provenance, "traced": True, "untraced": []}
+            fields = {**fields, "traced": True, "reasons": []}
         results.append({"example_id": row["example_id"], "subfamily": task["subfamily"],
             "pass": completed and correct and provenance["traced"], "completed_attempt": completed,
+            "pass_norm": completed and normalised and provenance["traced"],
             "untraced_numbers": provenance["untraced"],
             "pass_v3": completed and correct and row["tool_evidence_pass"] and fields["traced"],
             "untraced_v3": fields["reasons"],

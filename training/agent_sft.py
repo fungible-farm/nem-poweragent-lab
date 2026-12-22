@@ -96,9 +96,15 @@ def turn_segments(messages: list[dict[str, Any]], render: Render) -> list[tuple[
     for k, message in enumerate(messages):
         if message["role"] != "assistant":
             continue
-        history = render(messages[:k], False)
-        prompt = render(messages[:k], True)
-        rendered = render(messages[:k + 1], False)
+        # The harness re-sends only role, content and tool_calls (tool_probe), so the served history carries no
+        # reasoning from earlier assistant turns. Train on that prompt; the target turn keeps its own reasoning.
+        # The first scripted-thinking student trained on histories WITH reasoning and, served without it, wrote its
+        # reasoning into the answer on the second turn (backlog 0041, 21 of 90 held-out fits).
+        served = [{key: value for key, value in earlier.items() if key != "reasoning_content"}
+                  for earlier in messages[:k]]
+        history = render(served, False)
+        prompt = render(served, True)
+        rendered = render([*served, message], False)
         if not (prompt.startswith(history) and rendered.startswith(history)):
             raise ValueError(f"Template rewrote the history before assistant turn {k}")
         opening, turn = prompt[len(history):], rendered[len(history):]
@@ -203,6 +209,30 @@ def verify_hub_snapshot(model: dict[str, Any]) -> dict[str, str]:
     return hashes
 
 
+def tail_loss(model: Any, inputs: dict[str, Any], num_items_in_batch: int | None = None) -> Any:
+    """Cross-entropy over the supervised tail only, computing logits for just those positions (backlog 0041).
+
+    A turn is ignored prompt labels followed by supervised target labels, so the loss needs the logits of the target
+    positions and the one before them, not of the whole sequence. The default path upcasts every position's
+    full-vocabulary logits to float32, which for a 5,500-token sequence on Qwen3.5's 248k vocabulary is the allocation
+    that ran the 24 GB card out of memory. This is the same loss: summed over supervised tokens, divided by
+    ``num_items_in_batch`` when the trainer passes it (as the default path does) and by the supervised count otherwise.
+    Batch size is 1 (no padding), which is what the trainer uses.
+    """
+    import torch.nn.functional as functional
+
+    labels = inputs.pop("labels")
+    supervised = (labels[0] != IGNORE_LABEL).nonzero()
+    first = int(supervised[0])
+    keep = labels.shape[1] - first + 1  # the position before the first target predicts it
+    logits = model(**inputs, logits_to_keep=keep).logits[:, :-1, :]
+    targets = labels[:, first:]
+    total = functional.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), targets.reshape(-1),
+                                     ignore_index=IGNORE_LABEL, reduction="sum")
+    count = num_items_in_batch if num_items_in_batch is not None else int((targets != IGNORE_LABEL).sum())
+    return total / count
+
+
 def train(config_path: Path, preflight: bool = False) -> None:
     """Verify inputs, train, reload the saved adapter, merge and hash everything.
 
@@ -279,7 +309,15 @@ def train(config_path: Path, preflight: bool = False) -> None:
     model.config.use_cache = False
     model.enable_input_require_grads()
     warmup = math.ceil(max_steps * settings["warmup_fraction"])
-    trainer = Trainer(model=model, processing_class=tokenizer,
+    class TailLossTrainer(Trainer):
+        """The trainer with ``tail_loss`` (config ``training.tail_loss``): the same loss, far less logits memory."""
+
+        def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):  # noqa: ANN001
+            loss = tail_loss(model, dict(inputs), num_items_in_batch)
+            return (loss, None) if return_outputs else loss
+
+    trainer_class = TailLossTrainer if settings.get("tail_loss") else Trainer
+    trainer = trainer_class(model=model, processing_class=tokenizer,
         train_dataset=Dataset.from_list(features),
         data_collator=DataCollatorForSeq2Seq(tokenizer, padding=True, label_pad_token_id=IGNORE_LABEL),
         args=TrainingArguments(output_dir=str(out / "runs"), max_steps=max_steps, warmup_steps=warmup,

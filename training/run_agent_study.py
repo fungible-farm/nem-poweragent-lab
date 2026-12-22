@@ -140,6 +140,11 @@ def verify_student(directory: Path, events: TextIO) -> Path:
     return directory / "merged-bf16"
 
 
+# Extra evaluate_agent flags for every suite of this process (set by run_student_eval --python-tools);
+# a module constant rather than a parameter so every caller of ``session`` keeps its signature.
+EVALUATOR_FLAGS: tuple[str, ...] = ()
+
+
 def evaluation(model: str, port: int, tasks: Path, out: Path, first_turn_tool_choice: str = "auto",
                strict_level: str = "auto", evaluator: str = EVALUATOR) -> tuple[list[str], Path]:
     """The evaluate_agent command for one suite, at the shared concurrency and budgets.
@@ -150,13 +155,14 @@ def evaluation(model: str, port: int, tasks: Path, out: Path, first_turn_tool_ch
     return ([sys.executable, "-m", evaluator, "--base-url", f"http://127.0.0.1:{port}",
              "--model", model, "--tasks", str(tasks), "--exclude", str(TRAIN_SPLIT), "--out", str(out),
              "--concurrency", str(CONCURRENCY), "--first-turn-tool-choice", first_turn_tool_choice,
-             "--server-tool-strict-level", strict_level],
+             "--server-tool-strict-level", strict_level, *EVALUATOR_FLAGS],
             out.parent / f"{out.name}.log")
 
 
 def session(label: str, tag: str, source: Path, model_path: str, fraction: float, root: Path, events: TextIO,
             suites: list[tuple[str, Path, Path]] | list[tuple[str, Path, Path, str]], latency: bool,
-            restorebench: bool = False, strict_level: str = "auto", evaluator: str = EVALUATOR) -> None:
+            restorebench: bool = False, strict_level: str = "auto", evaluator: str = EVALUATOR,
+            reasoning: str | None = None) -> None:
     """Serve one model alone; optionally benchmark latency; run each suite; release it.
 
     Args:
@@ -171,7 +177,8 @@ def session(label: str, tag: str, source: Path, model_path: str, fraction: float
             procedure-in-the-prompt baseline).
     """
     name, model = f"powercoder-{root.name}-{label}-{tag}", f"powercoder-{label}"
-    reasoning = "nemotron_v3" if label.startswith("granite") else "qwen3"
+    if reasoning is None:
+        reasoning = "nemotron_v3" if label.startswith("granite") else "qwen3"
     port = 8101
     with MemorySampler(root / f"{label}-{tag}-memory.jsonl") as memory:
         try:

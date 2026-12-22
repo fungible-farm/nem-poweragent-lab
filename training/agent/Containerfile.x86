@@ -11,3 +11,8 @@ RUN pip install --no-cache-dir torch==2.13.0 torchvision==0.28.0 --index-url htt
       tokenizers==0.23.3 huggingface_hub==1.33.0 PyYAML==6.0.3 numpy==2.4.6 einops==0.8.2 sentencepiece==0.2.2 \
       protobuf==7.36.2 Jinja2==3.1.6 pillow==12.3.0 \
  && pip freeze > /installed.txt
+# Triton JIT-compiles its CUDA driver (driver.c) on first use, which needs a C compiler;
+# python:3.13-slim ships none. First GRPO update on sm3lly failed with "Failed to find C compiler"
+# (2026-10-24). Same fix as training/unsloth/Containerfile; last layer, so the pip layers stay cached.
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+ && rm -rf /var/lib/apt/lists/*

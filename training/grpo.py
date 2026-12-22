@@ -43,7 +43,16 @@ from typing import Any, TypedDict
 # Advantage = (r - mean) / (std + eps); groups with std below MIN_GROUP_STD carry no signal.
 ADVANTAGE_EPS: float = 1e-6
 MIN_GROUP_STD: float = 1e-9
+# How an attempt's turns are weighted in the update. "grpo": the group-relative advantage (groups with equal
+# rewards drop out). "rft": rejection-sampling fine-tuning, the Phase 1 control (backlog 0039): +1 for each
+# attempt the grader passed and nothing else, so the negative and relative signal is the only difference.
+WEIGHTINGS: tuple[str, ...] = ("grpo", "rft")
 CONCURRENCY: int = 8  # the evaluation's own (run_comparison.CONCURRENCY)
+# One attempt's model turns may not exceed the evaluation's own per-request ceiling (tool_probe.INFERENCE_TIMEOUT_S =
+# 1800 s), and a timed-out attempt is journaled as the terminal ``attempt_timeout`` and scored as unanswered.
+# Grading is local and fast; its bound only exists so a stuck grader fails the stage instead of holding it forever.
+ATTEMPT_TIMEOUT_S: float = 1800.0
+GRADE_TIMEOUT_S: float = 600.0
 WEIGHT_SUFFIXES: tuple[str, ...] = (".safetensors", ".safetensors.index.json", ".bin")  # agent_sft's
 GENERATION_CONFIG: str = "generation_config.json"
 
@@ -105,11 +114,13 @@ async def rollout(args: argparse.Namespace) -> list[Rollout]:
                                          temperature=args.temperature, return_token_ids=True)
             with journal.open("x") as stream:
                 try:
-                    await probe(options, stream)
+                    await asyncio.wait_for(probe(options, stream), ATTEMPT_TIMEOUT_S)
                 except (ValueError, KeyError, TypeError) as error:
                     record(stream, "model_protocol_error", {"type": type(error).__name__, "message": str(error)})
+                except asyncio.TimeoutError:
+                    record(stream, "terminal", {"state": "attempt_timeout", "timeout_s": ATTEMPT_TIMEOUT_S})
             async with grading:
-                graded = await asyncio.to_thread(grade, task, journal)
+                graded = await asyncio.wait_for(asyncio.to_thread(grade, task, journal), GRADE_TIMEOUT_S)
             events = [json.loads(line) for line in journal.read_text().splitlines() if line.strip()]
             completed = events[-1]["kind"] == "terminal" and events[-1]["payload"]["state"] == "answered"
             scored = reward(task, events, graded["answer"], completed)
@@ -149,8 +160,11 @@ class Sequence(TypedDict):
     group: str
 
 
-def sequences(rollout_dir: Path, seq_len: int) -> tuple[list[Sequence], dict[str, int]]:
-    """Every turn of every attempt with a non-zero advantage, from the journal's exact token ids.
+def sequences(rollout_dir: Path, seq_len: int, weighting: str = "grpo") -> tuple[list[Sequence], dict[str, int]]:
+    """Every turn of every attempt with a non-zero weight, from the journal's exact token ids.
+
+    The weight is the attempt's advantage (``weighting="grpo"``) or +1 for a graded pass and 0 otherwise
+    (``"rft"``).
 
     Raises:
         ValueError: if a turn lacks token ids (the rollout was not run with return_token_ids).
@@ -159,7 +173,8 @@ def sequences(rollout_dir: Path, seq_len: int) -> tuple[list[Sequence], dict[str
     out: list[Sequence] = []
     counts = {"attempts_used": 0, "turns": 0, "skipped_too_long": 0}
     for row in rows:
-        if not row["advantage"]:
+        weight = row["advantage"] if weighting == "grpo" else float(bool(row["passed"]))
+        if not weight:
             continue
         counts["attempts_used"] += 1
         for line in (rollout_dir / row["journal"]).read_text().splitlines():
@@ -174,7 +189,7 @@ def sequences(rollout_dir: Path, seq_len: int) -> tuple[list[Sequence], dict[str
                 counts["skipped_too_long"] += 1
                 continue
             out.append(Sequence(input_ids=prompt + completion, completion_start=len(prompt),
-                                advantage=row["advantage"], group=row["example_id"]))
+                                advantage=weight, group=row["example_id"]))
             counts["turns"] += 1
     return out, counts
 
@@ -212,8 +227,9 @@ def update(args: argparse.Namespace) -> None:
     if device != "cpu" and not torch.cuda.is_available():
         raise RuntimeError("Physical CUDA required for the update (--device cpu is for a smoke test only)")
     base_hashes = verify_hub_snapshot(model_cfg) if model_cfg["verify"] == "hub_snapshot" else verify_base(model_cfg)
-    set_seed(settings["seed"])
-    data, counts = sequences(args.rollouts, settings["seq_len"])
+    seed = settings["seed"] if args.seed is None else args.seed
+    set_seed(seed)
+    data, counts = sequences(args.rollouts, settings["seq_len"], args.weighting)
     if not data:
         raise ValueError("No rollout carries a non-zero advantage; nothing to learn from")
     loader = AutoModelForImageTextToText if model_cfg["loader"] == "image-text-to-text" else AutoModelForCausalLM
@@ -226,11 +242,15 @@ def update(args: argparse.Namespace) -> None:
     model = PeftModel.from_pretrained(load_base(), args.init_adapter, is_trainable=True)
     model.config.use_cache = False
     model.gradient_checkpointing_enable()
+    # from_pretrained returns eval mode, and checkpointing applies only in training mode (the Trainer
+    # calls train() for agent_sft). Without it the 3090's update ran out of memory at 23.5 GiB;
+    # with it, probe_update_memory measured 13.06 GiB peak at the full 8192 tokens.
+    model.train()
     model.enable_input_require_grads()
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=settings["learning_rate"],
                                   weight_decay=settings["weight_decay"])
     groups = sorted({s["group"] for s in data})
-    random.Random(settings["seed"]).shuffle(groups)
+    random.Random(seed).shuffle(groups)
     per_step = settings["groups_per_step"]
     log, start = [], time.monotonic()
     for step, first in enumerate(range(0, len(groups), per_step)):
@@ -254,7 +274,7 @@ def update(args: argparse.Namespace) -> None:
     tokenizer.save_pretrained(adapter)
     rollouts_sha = hashlib.sha256((args.rollouts / "rollouts.jsonl").read_bytes()).hexdigest()
     report = {"config": config, "config_sha256": digest(args.config), "base_sha256": base_hashes,
-              "init_adapter": str(args.init_adapter), "rollouts": str(args.rollouts),
+              "init_adapter": str(args.init_adapter), "rollouts": str(args.rollouts), "seed": seed, "weighting": args.weighting,
               "trajectories_sha256": rollouts_sha, "completed_steps": len(log), "sequences": len(data), **counts,
               "log_history": log, "wall_s": time.monotonic() - start, "device": device,
               "stand_in": "REINFORCE with GRPO group baseline; no ratio, clip or KL"}
@@ -303,6 +323,8 @@ def main() -> int:
     upd.add_argument("--rollouts", type=Path, required=True)
     upd.add_argument("--init-adapter", type=Path, required=True)
     upd.add_argument("--out", type=Path, required=True)
+    upd.add_argument("--seed", type=int, default=None, help="Overrides the config's training seed (replication runs)")
+    upd.add_argument("--weighting", choices=WEIGHTINGS, default="grpo")
     upd.add_argument("--device", default="cuda:0", help="cpu only for a smoke test of the update path")
     args = parser.parse_args()
     if args.step == "rollout":

@@ -110,6 +110,22 @@ def checked_absent_element(task: dict[str, Any], events: list[dict[str, Any]]) -
         asked = bad in {arguments.get(k) for k in ("element_id", "observation_id", "contingency_line")}
         if asked and UNKNOWN_ELEMENT in text and str(bad) in text:
             return True
+    # Backlog 0041: the same question asked from code. The trial list holds the solver's real replies, so a
+    # claim the program merely printed cannot satisfy this.
+    from powercoder.inference.provenance import observations
+
+    for observed in observations(events):
+        data = observed.get("data")
+        for trial in (data.get("trials") or []) if isinstance(data, dict) else []:
+            arguments = trial.get("arguments") or {}
+            asked = bad in {arguments.get(k) for k in ("element_id", "observation_id", "contingency_line")}
+            reply = str(trial.get("response", {}).get("error") or "")
+            if asked and UNKNOWN_ELEMENT in reply and str(bad) in reply:
+                return True
+        # The v2 shell: ``solver.exists`` answered False for the absent id (the shell lists every check it ran).
+        for check in (data.get("checks") or []) if isinstance(data, dict) else []:
+            if check.get("element_id") == bad and check.get("exists") is False:
+                return True
     return False
 
 

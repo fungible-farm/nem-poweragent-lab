@@ -32,6 +32,7 @@ from typing import TypedDict
 
 from powercoder.inference.tool_probe import record
 from training import run_comparison
+from training.grpo import WEIGHTINGS
 from training.run_agent_study import SMOKE, record_ledgers, session, verify_student
 from training.run_comparison import (GPU_MEMORY_FRACTION, HF_HUB, MEMINFO, await_memory, command, meminfo_bytes,
                                      serve, stop_server, write_comparison, write_numerical_comparison)
@@ -55,6 +56,11 @@ ROLLOUT_SEED: int = 20261024
 # sequence's activations. The first SFT run's ~93 GB was allocator caching before
 # expandable_segments, which the update container sets. Half of memory, plus await_memory's 8 GiB margin.
 TRAINING_MEMORY_FRACTION: float = 0.5
+# Stage deadlines, 3x the wall time measured in GRPO pilot r7's iteration 0 (rollouts 2,218 s, update
+# 4,830 s; pipeline.jsonl stage_start/stage_exit). Iteration 1's rollouts then hung for hours with an idle server
+# and no deadline; 3x is a chosen margin, not a tuned value. The merged-student evaluation stages are not bounded.
+ROLLOUT_STAGE_TIMEOUT_S: float = 3 * 2218.0
+UPDATE_STAGE_TIMEOUT_S: float = 3 * 4830.0
 PORT: int = 8101
 POLICY_MODEL: str = "powercoder-qwen-policy"
 
@@ -131,7 +137,9 @@ def run(args: argparse.Namespace, events: TextIO) -> None:
     fraction = profile["gpu_memory_fraction"]
     merged = verify_student(args.student, events)
     adapter = args.student / ADAPTER_NAME
-    for iteration in range(args.iterations):
+    if args.resume:  # the iterations finished; only evaluation is left (see main's --resume)
+        merged = verify_student(root / f"policy-{args.iterations}", events)
+    for iteration in range(0 if not args.resume else args.iterations, args.iterations):
         name = f"powercoder-{root.name}-policy-{iteration}"
         rollouts = root / f"rollouts-{iteration}"
         try:
@@ -139,7 +147,7 @@ def run(args: argparse.Namespace, events: TextIO) -> None:
             command([sys.executable, "-m", "training.grpo", "rollout", "--base-url", f"http://127.0.0.1:{PORT}",
                      "--model", POLICY_MODEL, "--tasks", str(POOL), "--out", str(rollouts), "--iteration", str(iteration),
                      "--tasks-per-iteration", str(TASKS_PER_ITERATION), "--k", str(SAMPLES_PER_TASK),
-                     "--temperature", str(TEMPERATURE), "--seed", str(ROLLOUT_SEED)], root / f"rollouts-{iteration}.log", events)
+                     "--temperature", str(TEMPERATURE), "--seed", str(args.seed)], root / f"rollouts-{iteration}.log", events, ROLLOUT_STAGE_TIMEOUT_S)
         finally:
             stop_server(name, root, events)
         record(events, "rollouts_complete", json.loads((rollouts / "summary.json").read_text()))
@@ -152,14 +160,18 @@ def run(args: argparse.Namespace, events: TextIO) -> None:
                  "-v", f"{HF_HUB}:/hub:ro", "-e", "HF_HUB_OFFLINE=1", "-e", "TRANSFORMERS_OFFLINE=1", "-e", "PYTHONUNBUFFERED=1",
                  "-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", profile["training_image"],
                  "python", "-m", "training.grpo", "update", "--config", str(CONFIG), "--rollouts", str(rollouts),
-                 "--init-adapter", str(adapter), "--out", str(policy)], root / f"update-{iteration}.log", events)
+                 "--init-adapter", str(adapter), "--out", str(policy), "--weighting", args.weighting,
+                 *(["--seed", str(args.update_seed)] if args.update_seed is not None else [])], root / f"update-{iteration}.log", events, UPDATE_STAGE_TIMEOUT_S)
         merged, adapter = verify_student(policy, events), policy / "adapter"
         record(events, "update_complete", {"iteration": iteration, "policy": str(policy)})
 
     students = {"qwen-student": args.student / "merged-bf16", "qwen-rl": merged}
     for label, source in students.items():
-        session(label, "pilot", source, "", fraction, root, events,
-                [("heldout", HELD_OUT, root / f"{label}-heldout"), ("smoke", SMOKE, root / f"{label}-smoke")], latency=False)
+        pending = [(suite, tasks, out) for suite, tasks, out in
+                   (("heldout", HELD_OUT, root / f"{label}-heldout"), ("smoke", SMOKE, root / f"{label}-smoke"))
+                   if not (out / "summary.json").exists()]  # --resume: keep evaluations that already finished
+        if pending:
+            session(label, "pilot", source, "", fraction, root, events, pending, latency=False)
     outcomes = {}
     for suite in ("heldout", "smoke"):
         first, second = root / f"qwen-student-{suite}", root / f"qwen-rl-{suite}"
@@ -179,14 +191,23 @@ def main() -> None:
     parser.add_argument("--root", type=Path, required=True, help="New run directory; must not exist")
     parser.add_argument("--student", type=Path, required=True, help="The r7 Qwen student's training directory")
     parser.add_argument("--iterations", type=int, default=ITERATIONS)
+    parser.add_argument("--seed", type=int, default=ROLLOUT_SEED, help="Rollout seed: which tasks each iteration draws")
+    parser.add_argument("--update-seed", type=int, default=None, help="Update seed; default is the config's")
+    parser.add_argument("--weighting", choices=WEIGHTINGS, default="grpo",
+                        help="grpo (the pilot) or rft (rejection-sampling control, backlog 0039)")
+    parser.add_argument("--resume", action="store_true",
+                        help="Root exists with every iteration done: re-run only the evaluations lacking a summary.json "
+                             "(a failed one's directory and its '-pilot' logs must first be moved aside)")
     parser.add_argument("--profile", choices=sorted(PROFILES), default="gb10")
     args = parser.parse_args()
     apply_profile(PROFILES[args.profile])
-    args.root.mkdir()
+    if not args.resume:
+        args.root.mkdir()
     signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
-    with (args.root / "pipeline.jsonl").open("x") as events:
+    with (args.root / "pipeline.jsonl").open("a" if args.resume else "x") as events:
         record(events, "driver_start", {"pid": os.getpid(), "unix_time": time.time(), "student": str(args.student),
-                                        "iterations": args.iterations, "tasks_per_iteration": TASKS_PER_ITERATION,
+                                        "iterations": args.iterations, "seed": args.seed, "update_seed": args.update_seed,
+                                        "weighting": args.weighting, "tasks_per_iteration": TASKS_PER_ITERATION,
                                         "samples_per_task": SAMPLES_PER_TASK, "temperature": TEMPERATURE,
                                         "profile": args.profile, **PROFILES[args.profile]})
         suspended = []
